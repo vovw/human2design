@@ -1,0 +1,12 @@
+[project]
+name = "hand_opt"
+version = "1.0.0"
+description = "Generating Robot Hands from Human Demonstrations"
+requires-python = ">=3.10"
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["script", "design_gen"]

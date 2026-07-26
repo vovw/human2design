@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Data (not distributed with the code)
+data/**
+!data/oakink_contact_tip/
+!data/oakink_contact_tip/.gitkeep
+
+# Generated outputs
+output/
+runs/
+script/runs_ckpt_actor_eval/
+*.stl
+*.urdf
+*.usd

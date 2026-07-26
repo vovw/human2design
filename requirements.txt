@@ -1,0 +1,6 @@
+numpy
+scipy
+torch
+trimesh
+python-fcl
+tensorboard
