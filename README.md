@@ -199,7 +199,7 @@ cd ../design_gen
 python treemesh_gen.py --urdf ../script/kinematic_tree.urdf --out tree.stl
 ```
 
-For the fully actuated hands, each joint is a simple disk in the generated mesh. The user need to align the designated motor holder (eg Dynamixel XL330) to that disk in a CAD software (eg Fusion 360). For the mimic hands, the passive joints have print-in-place joints, but they also need to be cleaned up in CAD software so that the joints do not fused. Specifically, the meshes need to be cut with the outer wall of the cylinder and only keep the outer part of the links.
+For the fully actuated hands, each joint is a simple disk in the generated mesh. The user needs to align the designated motor holder (eg Dynamixel XL330) to that disk in a CAD software (eg Fusion 360). For the mimic hands, the passive joints have print-in-place joints, but they also need to be cleaned up in CAD software so that the joints do not fuse. Specifically, the meshes need to be cut with the outer wall of the cylinder and only keep the outer part of the links. Example Fusion files are provided in `designs/`.
 
 ## Visualization (optional)
 
