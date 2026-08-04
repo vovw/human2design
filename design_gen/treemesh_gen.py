@@ -5,6 +5,8 @@ import trimesh
 from collections import defaultdict, deque
 from scipy.spatial.transform import Rotation as R
 
+from script.motors import MotorSpec, add_motor_arg, get_motor
+
 def parse_xyz_rpy(elem):
     xyz = np.zeros(3)
     rpy = np.zeros(3)
@@ -126,7 +128,7 @@ def make_link_box(p0, p1, thickness):
     box.apply_transform(T)
     return box
 
-def render_link_visuals(visuals_by_link, T_world, add_joint=True, joints=[], joint_endpoints=None):
+def render_link_visuals(visuals_by_link, T_world, add_joint=True, joints=[], joint_endpoints=None, params=None):
     """Render link geometry.
     - When add_joint is False, render URDF link visuals exactly (viewer match).
     - When add_joint is True, ignore link visuals and draw bars that connect
@@ -157,7 +159,8 @@ def render_link_visuals(visuals_by_link, T_world, add_joint=True, joints=[], joi
         return meshes
 
     # add_joint: generate bars between joint endpoints (from joints already placed)
-    params = joint_params()
+    if params is None:
+        params = joint_params()
 
     # Use endpoints provided by joint rendering step
     revolute = [j for j in joints if j.get('type') == 'revolute']
@@ -372,24 +375,25 @@ def render_revolute_joint_meshes(joints, T_world, params, flip_index=None, flip_
 
     return meshes, endpoints
 
-def joint_params():
-    return {
-        "thickness": 0.004,      # Link thickness
-        "shaft_radius": 0.003,   # Center cylinder radius (child attachment)
-        "clearance": 0.00025,     # Clearance between shaft and ring
-        "wall": 0.002,           # Ring wall thickness
-        "ring_len": 0.005,       # Length of outer ring
-        "shaft_len": 0.010,      # Length of center cylinder (twice the ring length)
-        # Gaps to avoid links penetrating joint meshes when connecting endpoints
-        "link_parent_gap": 0.001, # Pull back from parent cylinder tip along the link (m)
-        "link_child_gap": 0.000 # Pull back from child ring plane along the link (m)
-    }
+def joint_params(motor=None):
+    """Printable joint geometry for a given actuator profile.
+
+    ``motor`` is a name or a :class:`~script.motors.MotorSpec`; ``None``
+    selects the default (XL330) profile, whose values are identical to the
+    constants this function used to return.
+    """
+    spec = motor if isinstance(motor, MotorSpec) else get_motor(motor)
+    return spec.joint_mesh.as_dict()
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--urdf", default="../script/kinematic_tree.urdf")
     ap.add_argument("--out", default="tree.stl")
+    add_motor_arg(ap)
     args = ap.parse_args()
+
+    motor_spec = get_motor(args.motor)
+    print(f"Actuator: {motor_spec.summary()}")
 
     add_joint = True
 
@@ -399,7 +403,7 @@ def main():
     joint_angles = np.zeros(revolute_count)
     T_world = compute_transforms(joints, base, joint_angles)
 
-    params = joint_params()
+    params = joint_params(motor_spec)
     meshes = []
 
     origin_box = trimesh.creation.box([0.03, 0.02, 0.01])
@@ -411,10 +415,10 @@ def main():
         flip_index = np.zeros(revolute_count, dtype=bool)
         joint_meshes, joint_endpoints = render_revolute_joint_meshes(joints, T_world, params, flip_index=flip_index, flip_axis=flip_axis, verbose=True, joint_pos_only=True)
         meshes.extend(joint_meshes)
-        link_meshes, link_names = render_link_visuals(visuals_by_link, T_world, add_joint=True, joints=joints, joint_endpoints=joint_endpoints)
+        link_meshes, link_names = render_link_visuals(visuals_by_link, T_world, add_joint=True, joints=joints, joint_endpoints=joint_endpoints, params=params)
         meshes.extend(link_meshes)
     else:
-        meshes.extend(render_link_visuals(visuals_by_link, T_world, add_joint=False))
+        meshes.extend(render_link_visuals(visuals_by_link, T_world, add_joint=False, params=params))
 
     trimesh.util.concatenate(meshes).export(args.out)
     print("Wrote", args.out)

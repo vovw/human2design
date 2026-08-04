@@ -9,4 +9,8 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["script", "design_gen"]
+packages = ["script", "design_gen", "hand_control"]
+
+[project.optional-dependencies]
+# Only needed to drive real servos; the design pipeline does not import it.
+control = ["pyserial"]

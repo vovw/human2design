@@ -39,9 +39,8 @@ from torch.utils.tensorboard import SummaryWriter
 from ktree_rotbnt_offsetfix import (
     KinematicsTreeLearner,
     MIN_JOINT_ANGLE,
-    MIN_LINK_LENGTH,
-    MAX_LINK_LENGTH,
 )
+from script.motors import add_motor_arg, get_motor
 
 from design_gen.finger_gen_offset import FingerGen
 from script.script_utils import resolve_data_path
@@ -175,7 +174,10 @@ def decode_and_apply_action(model: KinematicsTreeLearner, a: torch.Tensor) -> to
     raw_init = a[k:k+total_joints]; k += total_joints
     assert k == a.numel(), (k, a.numel())
 
-    link_lengths = MIN_LINK_LENGTH + (MAX_LINK_LENGTH - MIN_LINK_LENGTH) * torch.sigmoid(raw_ll)
+    # Bounds come from the model's actuator profile, so a link can always
+    # physically host the servo the design is being generated for.
+    min_link, max_link = model.min_link_length, model.max_link_length
+    link_lengths = min_link + (max_link - min_link) * torch.sigmoid(raw_ll)
     joint_orient = raw_ori.view(total_joints, 6)
     mimic_offset = torch.clamp(raw_off, -3.14159, 3.14159)
     mimic_k_res  = torch.clamp(raw_krs, 0.0, 10.0)
@@ -306,15 +308,17 @@ def eval_worker_loop(worker_rank: int, gpu_id: int, cfg: dict, task_q, result_q)
     if mimic_arr.sum() == 0:
         mimic_arr = None
 
+    motor = get_motor(cfg.get("motor"))
     model = KinematicsTreeLearner(
         joint_list,
         device=device,
         freeze_design=False,
         is_mimic=True,
         mimic_arr=mimic_arr,
+        motor=motor,
     ).to(device)
 
-    finger_gen = FingerGen(verbose=False)
+    finger_gen = FingerGen(verbose=False, motor=motor)
 
     cache_path = None
     cache_cp_t = None
@@ -496,6 +500,7 @@ def train(args):
     # evaluator
     mp_cfg = dict(
         seed=seed,
+        motor=args.motor,
         tree_struct=args.tree_struct,
         mimic_arr=args.mimic_arr,
         inner_steps=args.inner_steps,
@@ -626,6 +631,7 @@ def build_argparser():
     p.add_argument("--procs_per_gpu", type=int, default=2)
     p.add_argument("--tree_struct", type=str, default="1-2-2")
     p.add_argument("--mimic_arr", type=str, default="0101")
+    add_motor_arg(p)
 
     # evaluation inner opt
     p.add_argument("--inner_steps", type=int, default=500)

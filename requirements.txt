@@ -4,3 +4,5 @@ torch
 trimesh
 python-fcl
 tensorboard
+# Only needed to drive real servos (hand_control/); the design pipeline does not import it.
+pyserial

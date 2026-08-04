@@ -6,6 +6,8 @@ from scipy.spatial.transform import Rotation as R
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
 
+from script.motors import MotorSpec, add_motor_arg, get_motor
+
 class URDFGenerator:
     """
     Generates a URDF file from a kinematics tree data file using XML tools.
@@ -14,12 +16,15 @@ class URDFGenerator:
     and two branches originating from the end of the root chain.
     """
 
-    def __init__(self, ktree_npz_path):
+    def __init__(self, ktree_npz_path, motor=None):
         """
         Initializes the URDFGenerator with data from a .npz file.
 
         Args:
             ktree_npz_path (str): Path to the .npz file containing the kinematics tree data.
+            motor: Actuator profile name or MotorSpec. When None, the profile
+                recorded in the design file is used; designs written before
+                motors were configurable fall back to the default profile.
         """
         try:
             data = np.load(ktree_npz_path, allow_pickle=True)
@@ -52,10 +57,27 @@ class URDFGenerator:
                 return None
             self.mimic_multiplier = _norm_optional(self.mimic_multiplier)
             self.mimic_offset = _norm_optional(self.mimic_offset)
+
+            # Prefer an explicitly requested motor, else the one the design was
+            # optimized for, else the default profile.
+            if motor is None:
+                motor = self._motor_from_design(data)
+            self.motor = motor if isinstance(motor, MotorSpec) else get_motor(motor)
+            print(f"Actuator: {self.motor.summary()}")
+
             print(f"Successfully loaded kinematics tree data from {ktree_npz_path}")
         except Exception as e:
             print(f"Error loading data from {ktree_npz_path}: {e}")
             raise
+
+    @staticmethod
+    def _motor_from_design(data):
+        """Read the actuator name recorded by ktree_rotbnt_offsetfix, if any."""
+        if 'motor' not in getattr(data, 'files', []):
+            return None
+        raw = data['motor']
+        name = str(raw.item() if getattr(raw, 'ndim', 0) == 0 else raw)
+        return name if name and name != 'None' else None
 
     def generate_urdf_tree(self, robot_name="kinematic_tree"):
         """
@@ -119,24 +141,41 @@ class URDFGenerator:
         print(f"Joint angles: {self.joint_angles.min(axis=0)} to {self.joint_angles.max(axis=0)}, std: {self.joint_angles.std(axis=0)}")
 
     def _add_link(self, parent_element, name, length):
-        """Helper to create and add a single link element."""
+        """Helper to create and add a single link element.
+
+        Each link carries one actuator, so the link is modelled as a uniform
+        box with the actuator's mass and the selected profile's cross-section.
+        """
         link = ET.SubElement(parent_element, 'link', name=name)
-        
+
+        thickness = self.motor.joint_mesh.thickness
+        mass = self.motor.mass_kg
+        length = float(length)
+        # Uniform rectangular cuboid about its own centre: I = m(a^2+b^2)/12
+        ixx = mass * (thickness ** 2 + thickness ** 2) / 12.0
+        iyy = mass * (length ** 2 + thickness ** 2) / 12.0
+        izz = mass * (length ** 2 + thickness ** 2) / 12.0
+
         inertial = ET.SubElement(link, 'inertial')
-        ET.SubElement(inertial, 'mass', value='0.01')
-        ET.SubElement(inertial, 'inertia', ixx="1e-6", ixy="0", ixz="0", iyy="1e-6", iyz="0", izz="1e-6")
-        
+        ET.SubElement(inertial, 'origin', xyz=f"{length / 2} 0 0", rpy="0 0 0")
+        ET.SubElement(inertial, 'mass', value=f"{mass:.6g}")
+        ET.SubElement(inertial, 'inertia',
+                      ixx=f"{ixx:.6g}", ixy="0", ixz="0",
+                      iyy=f"{iyy:.6g}", iyz="0", izz=f"{izz:.6g}")
+
+        box_size = f"{length} {thickness:.6g} {thickness:.6g}"
+
         visual = ET.SubElement(link, 'visual')
         ET.SubElement(visual, 'origin', xyz=f"{length / 2} 0 0", rpy="0 0 0")
         geometry_v = ET.SubElement(visual, 'geometry')
-        ET.SubElement(geometry_v, 'box', size=f"{length} 0.004 0.004")
+        ET.SubElement(geometry_v, 'box', size=box_size)
         material = ET.SubElement(visual, 'material', name='grey')
         ET.SubElement(material, 'color', rgba='0.5 0.5 0.5 1')
 
         collision = ET.SubElement(link, 'collision')
         ET.SubElement(collision, 'origin', xyz=f"{length / 2} 0 0", rpy="0 0 0")
         geometry_c = ET.SubElement(collision, 'geometry')
-        ET.SubElement(geometry_c, 'box', size=f"{length} 0.004 0.004")
+        ET.SubElement(geometry_c, 'box', size=box_size)
 
     def _add_joint(self, parent_element, joint_idx, parent_link_name, child_link_name, rpy_override=None, parent_joint_idx=None):
         """Helper to create and add a single joint element.
@@ -183,7 +222,10 @@ class URDFGenerator:
         axis_str = f"{axis[0]} {axis[1]} {axis[2]}"
         ET.SubElement(joint, 'axis', xyz=axis_str)
         
-        ET.SubElement(joint, 'limit', effort="1.0", velocity="1.0", lower="-3.14159", upper="3.14159")
+        ET.SubElement(joint, 'limit',
+                      effort=f"{self.motor.stall_torque_nm:.6g}",
+                      velocity=f"{self.motor.no_load_speed_rad_s:.6g}",
+                      lower="-3.14159", upper="3.14159")
 
         # Add URDF mimic if provided
         if getattr(self, 'has_mimic', False) and self.mimic_arr is not None and parent_joint_idx is not None:
@@ -298,6 +340,8 @@ if __name__ == "__main__":
                         help="Path to save the generated .urdf file.")
     parser.add_argument('--robot_name', type=str, default="kinematic_tree_hand",
                         help="Name of the robot in the URDF file.")
+    parser.add_argument('--motor', type=str, default=None,
+                        help="Override the actuator profile recorded in the design file.")
     args = parser.parse_args()
 
     # Ensure the output directory exists
@@ -305,7 +349,7 @@ if __name__ == "__main__":
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
 
-    generator = URDFGenerator(args.input)
+    generator = URDFGenerator(args.input, motor=args.motor)
     urdf_tree = generator.generate_urdf_tree(args.robot_name)
     out_path = args.output
     if getattr(generator, 'has_mimic', False):

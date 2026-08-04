@@ -15,13 +15,19 @@ from design_gen import treemesh_gen as tg
 from design_gen.collision_check import CollisionCheck
 from design_gen.utils import *
 from script.ktree_rotbnt_offsetfix import KinematicsTreeLearner
+from script.motors import MotorSpec, add_motor_arg, get_motor
 from script.script_utils import (get_sin_tau_parent, load_design,
                                  rotation_6d_to_matrix)
 
 
 class FingerGen:
-    def __init__(self, verbose=False):
+    def __init__(self, verbose=False, motor=None):
         self.verbose = verbose
+        # Actuator profile driving the printable joint geometry. A design
+        # loaded from disk overrides this with the profile it was optimized
+        # for, unless one was passed explicitly here.
+        self._motor_override = motor is not None
+        self.motor = motor if isinstance(motor, MotorSpec) else get_motor(motor)
         self.reset_params()
     
     def reset_params(self):
@@ -33,6 +39,8 @@ class FingerGen:
         self.collision_check = CollisionCheck(verbose=self.verbose)
 
     def load_design_from_model(self, model: KinematicsTreeLearner, joint_angles: np.ndarray):
+        if not self._motor_override:
+            self.motor = model.motor
         self.link_lengths = model.link_lengths.detach().cpu().numpy()
         self.joint_list = model.joint_list
         self.mimic_arr = model.mimic_arr.detach().cpu().numpy()
@@ -72,6 +80,13 @@ class FingerGen:
             print(f"Loading design from: {file_path}")
 
         data = np.load(file_path, allow_pickle=True)
+        if not self._motor_override and 'motor' in data.files:
+            raw = data['motor']
+            name = str(raw.item() if getattr(raw, 'ndim', 0) == 0 else raw)
+            if name and name != 'None':
+                self.motor = get_motor(name)
+        if self.verbose:
+            print(f"Actuator: {self.motor.summary()}")
         self.link_lengths = data['link_lengths']
         self.joint_list = data['joint_list']
         self.mimic_arr = data['mimic_arr']
@@ -310,7 +325,7 @@ class FingerGen:
         self.prev_minor_name = link_names[2]
 
         # --- Render joint visuals
-        params = tg.joint_params()
+        params = tg.joint_params(self.motor)
         # Use our name-keyed T_world so treemesh_gen can find parent/child frames
         joint_meshes, endpoints = tg.render_revolute_joint_meshes(
             joints, T_world, params, flip_index=flip_arr, flip_axis=flip_axis,
@@ -319,14 +334,14 @@ class FingerGen:
 
         # Render links with our endpoints so bars run (3→0)=a, (0→1)=b, (1→2)=c, (2→3)=d
         link_meshes, _ = tg.render_link_visuals(
-            {}, T_world, add_joint=True, joints=joints, joint_endpoints=endpoints
+            {}, T_world, add_joint=True, joints=joints, joint_endpoints=endpoints, params=params
         )
 
         meshes = joint_meshes + link_meshes
         return meshes, link_meshes, link_names
 
     def make_terminal_bar(self, length, q, is_flip=False, terminal_name=None):
-        params = tg.joint_params()
+        params = tg.joint_params(self.motor)
         axis = np.array([0, 0, 1])
 
         p3 = np.zeros(3) + length * np.array([-1, 0, 0])
@@ -482,7 +497,7 @@ class FingerGen:
             'axis':   np.array([0.0, 0.0, 1.0]),  
         })
 
-        params = tg.joint_params()
+        params = tg.joint_params(self.motor)
         t = params['thickness']
         visuals = {
             'link_0': [
@@ -492,7 +507,7 @@ class FingerGen:
         }
         joint_meshes, joint_endpoints = tg.render_revolute_joint_meshes(joints, T_world, params, verbose=self.verbose, flip_index=flip_index, flip_axis=flip_axis)
         meshes.extend(joint_meshes)
-        link_meshes, link_names = tg.render_link_visuals(visuals, T_world, add_joint=True, joints=joints, joint_endpoints=joint_endpoints)
+        link_meshes, link_names = tg.render_link_visuals(visuals, T_world, add_joint=True, joints=joints, joint_endpoints=joint_endpoints, params=params)
         meshes.extend(link_meshes)
 
         return meshes, link_meshes, link_names, prev_T, seg_ends
@@ -533,7 +548,7 @@ class FingerGen:
         self.link_parents[f"pre_branch{bid}"] = ["link_0"]
         self.link_parents[f"link_b{bid}_1"] = [f"pre_branch{bid}"]
 
-        params = tg.joint_params()
+        params = tg.joint_params(self.motor)
         t = params['thickness']
         visuals = {
             f'pre_branch{bid}': [
@@ -560,7 +575,7 @@ class FingerGen:
         skip_ids = [len(joints) - 1]
         joint_meshes, joint_endpoints = tg.render_revolute_joint_meshes(joints, T_world, params, flip_index=flip_index, flip_axis=flip_axis, skip_ids=skip_ids, verbose=self.verbose)
         meshes.extend(joint_meshes)
-        link_meshes, link_names = tg.render_link_visuals(visuals, T_world, add_joint=True, joints=joints, joint_endpoints=joint_endpoints)
+        link_meshes, link_names = tg.render_link_visuals(visuals, T_world, add_joint=True, joints=joints, joint_endpoints=joint_endpoints, params=params)
         meshes.extend(link_meshes)
         self.prev_major_name = f'pre_branch{bid}'
 
@@ -784,6 +799,8 @@ if __name__ == "__main__":
     ap.add_argument("--verbose", action="store_true", default=False)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--default_flip", action="store_true", default=False)
+    ap.add_argument("--motor", type=str, default=None,
+                    help="Override the actuator profile recorded in the design file.")
     args = ap.parse_args()
     add_end_bar = args.end_bar.lower() == "true"
 
@@ -791,7 +808,7 @@ if __name__ == "__main__":
 
     curr_dir = os.path.dirname(os.path.abspath(__file__))
     input_file = os.path.join(curr_dir, args.input)
-    finger_gen = FingerGen(verbose=args.verbose)
+    finger_gen = FingerGen(verbose=args.verbose, motor=args.motor)
     finger_gen.load_design(input_file, max_J=args.max_J)
     start_time = time.time()
     meshes, best_idx = finger_gen.generate_finger(init_q=args.init_q, add_end_bar=add_end_bar, use_idx=args.use_idx, max_rand=args.max_rand, angle_diff=True, default_flip=args.default_flip)

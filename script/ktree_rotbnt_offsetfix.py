@@ -8,11 +8,21 @@ import os
 
 import argparse
 from script.script_utils import *
+from script.motors import MotorSpec, add_motor_arg, get_motor
 
-LINK_WIDTH = 0.01
-MIN_LINK_LENGTH = 0.025
-MIN_MIMIC_LINK_LENGTH = 0.02
-MAX_LINK_LENGTH = 0.15
+# Default actuator profile. The module-level bounds below are kept so that
+# existing importers keep working; anything motor-dependent should read the
+# corresponding attribute off a KinematicsTreeLearner instead, since that
+# reflects the profile the model was actually built with.
+DEFAULT_MOTOR_SPEC = get_motor(None)
+
+LINK_WIDTH = DEFAULT_MOTOR_SPEC.link_width
+MIN_LINK_LENGTH = DEFAULT_MOTOR_SPEC.min_link_length
+MIN_MIMIC_LINK_LENGTH = DEFAULT_MOTOR_SPEC.min_mimic_link_length
+MAX_LINK_LENGTH = DEFAULT_MOTOR_SPEC.max_link_length
+
+# Kinematic, not actuator-dependent: keeps joints away from the singular
+# fully-extended pose regardless of which servo drives them.
 MIN_JOINT_ANGLE = 0.3
 
 def step_perp_to_Z(curr_rot, link_len):
@@ -96,15 +106,25 @@ def init_orientations_away(num_joints, device, angle_min=0.5, dtype=torch.float3
     return rot_to_6d(R)                 # (num_joints, 6) 
 
 class KinematicsTreeLearner(nn.Module):
-    def __init__(self, joint_list, device='cpu', freeze_design=False, is_mimic=False, mimic_arr=None):
+    def __init__(self, joint_list, device='cpu', freeze_design=False, is_mimic=False, mimic_arr=None, motor=None):
         super().__init__()
         self.device = device
         self.is_mimic = is_mimic
+
+        # Actuator profile: fixes how close links may pass and how short a
+        # link may be while still hosting a servo. Accepts a name or a
+        # MotorSpec; None selects the default (XL330) profile.
+        self.motor = motor if isinstance(motor, MotorSpec) else get_motor(motor)
+        self.link_width = self.motor.link_width
+        self.min_link_length = self.motor.min_link_length
+        self.min_mimic_link_length = self.motor.min_mimic_link_length
+        self.max_link_length = self.motor.max_link_length
+
         # Tree structure: root -> branch1, branch2
         self.joint_list = np.array(joint_list) # for now, assume len=3
         # Link lengths make it range from 0.01 to 0.05
-        self.link_lengths = nn.Parameter(torch.abs(torch.randn(np.sum(joint_list), device=device)) * 0.04 + MIN_LINK_LENGTH)
-        self.pre_link_lengths = nn.Parameter(torch.zeros(len(joint_list), device=device) + MIN_LINK_LENGTH)
+        self.link_lengths = nn.Parameter(torch.abs(torch.randn(np.sum(joint_list), device=device)) * 0.04 + self.min_link_length)
+        self.pre_link_lengths = nn.Parameter(torch.zeros(len(joint_list), device=device) + self.min_link_length)
         # Joint orientations (6D rotation representation, 6 params per joint)
         self.joint_orientations = torch.nn.Parameter(
             init_orientations_away(np.sum(joint_list), device=self.device, angle_min=0.8)
@@ -274,8 +294,8 @@ class KinematicsTreeLearner(nn.Module):
                 sin_tau = get_sin_tau_parent(axes_list)
 
                 mimic_k = sin_tau[1:] + self.mimic_k_res      # broadcast (1,J) over B
-                mimic_loss += F.mse_loss(self.link_lengths[:-1] * mimic_k[0, :] * self.mimic_arr, self.mimic_arr * (MIN_MIMIC_LINK_LENGTH+0.02), reduction='mean') * 1e2
-                mimic_loss += torch.sum(torch.relu(MIN_MIMIC_LINK_LENGTH - (self.link_lengths[:-1] * mimic_k)*self.mimic_arr)) * 1e3
+                mimic_loss += F.mse_loss(self.link_lengths[:-1] * mimic_k[0, :] * self.mimic_arr, self.mimic_arr * (self.min_mimic_link_length+0.02), reduction='mean') * 1e2
+                mimic_loss += torch.sum(torch.relu(self.min_mimic_link_length - (self.link_lengths[:-1] * mimic_k)*self.mimic_arr)) * 1e3
                 mimic_loss += torch.mean(torch.abs(axes_list[1:, :].T.abs() - axis_y)*self.mimic_arr) * 1e0
 
 
@@ -305,8 +325,8 @@ class KinematicsTreeLearner(nn.Module):
                     mimic_scheduler.step()
 
             # Clamp to reasonable bounds to prevent parameter explosion
-            self.link_lengths.data.clamp_(MIN_LINK_LENGTH, MAX_LINK_LENGTH)
-            self.pre_link_lengths.data.clamp_(MIN_LINK_LENGTH, MAX_LINK_LENGTH)
+            self.link_lengths.data.clamp_(self.min_link_length, self.max_link_length)
+            self.pre_link_lengths.data.clamp_(self.min_link_length, self.max_link_length)
             joint_angles.data.clamp_(-3.14159, 3.14159)
 
             if self.is_mimic:
@@ -487,7 +507,7 @@ class KinematicsTreeLearner(nn.Module):
         mask_keep = mask_keep & (~shares_endpoint)
 
         d_seg = segment_pairwise_dist(seg_ends, mask_keep=mask_keep, mask_value=1.0)
-        penalty = torch.relu(LINK_WIDTH - d_seg).sum()
+        penalty = torch.relu(self.link_width - d_seg).sum()
 
         return penalty
 
@@ -599,9 +619,10 @@ class KinematicsTreeLearner(nn.Module):
                 return np.array(x)
 
             mimic_k = self.mimic_k_res + get_sin_tau_parent(axes_list)[1:]
-            np.savez(joint_file, 
+            np.savez(joint_file,
                     joint_angles=_to_np(this_joint_angles),
                     joint_list=_to_np(self.joint_list),
+                    motor=self.motor.name,
                     link_lengths=_to_np(self.link_lengths),
                     pre_link_lengths=_to_np(self.pre_link_lengths),
                     joint_quaternions=joint_quaternions,
@@ -640,7 +661,8 @@ if __name__ == "__main__":
     parser.add_argument('--load_design', type=str, default=None, help='Load design variables from file')
     parser.add_argument('--out_dir', type=str, default='ktree_rotbnt',
                         help='Output subdirectory under data/ (or a path)')
-    
+    add_motor_arg(parser)
+
     args = parser.parse_args()
     if args.save_design:
         assert args.opt_design_only, "opt_design_only must be True when save_design is True"
@@ -687,7 +709,11 @@ if __name__ == "__main__":
     freeze_design = False if not args.load_design else True
     if args.unfreeze_design_iter > 0:
         freeze_design = False
-    model = KinematicsTreeLearner(joint_list, device=args.device, freeze_design=freeze_design, is_mimic=is_mimic, mimic_arr=mimic_arr)
+    motor_spec = get_motor(args.motor)
+    print(f"Actuator: {motor_spec.summary()}")
+    if motor_spec.provenance:
+        print(f"  {motor_spec.provenance}")
+    model = KinematicsTreeLearner(joint_list, device=args.device, freeze_design=freeze_design, is_mimic=is_mimic, mimic_arr=mimic_arr, motor=motor_spec)
     
     joint_angles = None
     if args.load_design:
